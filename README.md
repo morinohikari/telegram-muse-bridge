@@ -93,3 +93,7 @@ config.example.json
 tests/test_bridge.py
 README.fa.md       Persian quickstart
 ```
+## Token usage
+
+Oh, and don't worry about tokens 🙂 This bridge doesn't keep your agent awake 24/7 burning through them like some setups do. The hook just takes a quick peek at a small queue file every 5 seconds; your agent only wakes up when a Telegram message actually arrives, and when there's nothing to do, it sleeps — no tokens used at all.
+
