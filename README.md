@@ -10,6 +10,9 @@ Rewrite of [bni016/telegram-muse-bridge](https://github.com/bni016/telegram-muse
 (MIT), restructured into tested modules. Queue file format is compatible
 with v1, so the worker contract is unchanged.
 
+📖 **آموزش صفر تا صد فارسی قدم‌به‌قدم:** [docs/FA-TUTORIAL.md](docs/FA-TUTORIAL.md)
+— از ساخت ربات با BotFather تا تست اول، بدون تجربه‌ی فنی.
+
 ## What's better than v1
 
 - **Clean modules** instead of one 1,568-line daemon + 397-line bash hook:
