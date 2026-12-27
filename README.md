@@ -21,7 +21,10 @@ with v1, so the worker contract is unchanged.
   `bridge/health.py`. The bash hook is now a 6-line wrapper.
 - **Credential surrogates first-class**: `bot_token` may be a raw token or
   a Muse `hsurr:...` surrogate; URL building handles both in one code
-  path (quote segment → build → unquote), no local string patches.
+  path (quote segment → build → unquote), no local string patches. With
+  the marker `hsurr:custom.telegram` (your vault connection name), a
+  fresh short-lived surrogate is fetched per call (60s cache) instead of
+  storing one in config.
 - **Typed, validated config** (dataclass): every problem listed at startup.
 - **Reliability**: atomic queue writes (tmp+fsync+rename, 0600), offset
   persisted only after durable handling, persisted update_id dedupe (no

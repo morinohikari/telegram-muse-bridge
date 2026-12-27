@@ -60,16 +60,36 @@ class TelegramClient:
                  backoff_base: float = 1.0, sleep=time.sleep,
                  opener=None, log=lambda msg: None):
         self.token = token
+        self._surrogate_cache: tuple[float, str] | None = None
         self.max_retries = max_retries
         self.backoff_base = backoff_base
         self._sleep = sleep
         self._opener = opener or urllib.request.urlopen
         self._log = log
 
+    def _current_token(self) -> str:
+        """Resolve a fresh Muse surrogate per call (60s cache).
+
+        Local install adaptation: config holds the marker
+        ``hsurr:custom.telegram``; the real surrogate is short-lived, so
+        it is fetched from authd through dynamic_credentials instead of
+        being stored. Raw tokens and plain surrogates pass through."""
+        if not self.token.startswith("hsurr:custom."):
+            return self.token
+        now = time.time()
+        if self._surrogate_cache and now - self._surrogate_cache[0] < 60:
+            return self._surrogate_cache[1]
+        import sys
+        sys.path.insert(0, "/opt/muse/skills/custom-connector-setup/bin")
+        from dynamic_credentials import dynamic_credential_entry
+        surrogate = dynamic_credential_entry(self.token[len("hsurr:"):])["surrogate"]
+        self._surrogate_cache = (now, surrogate)
+        return surrogate
+
     # -- transport ------------------------------------------------------
     def _once(self, method: str, payload: dict | None, timeout: float,
               multipart: tuple[bytes, str] | None) -> dict:
-        url = build_url(self.token, method)
+        url = build_url(self._current_token(), method)
         if multipart:
             data, ctype = multipart
             req = urllib.request.Request(url, data=data,
@@ -187,7 +207,7 @@ class TelegramClient:
         size = result.get("file_size") or 0
         if size and size > max_bytes:
             return {"ok": False, "description": f"file too large ({size} bytes)"}
-        url = build_file_url(self.token, result.get("file_path", ""))
+        url = build_file_url(self._current_token(), result.get("file_path", ""))
         try:
             with self._opener(urllib.request.Request(url), timeout=60) as r:
                 data = r.read(max_bytes + 1)

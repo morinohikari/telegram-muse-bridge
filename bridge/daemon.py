@@ -168,6 +168,8 @@ class Daemon:
         sender = msg.get("from") or {}
         chat_id, user_id = chat.get("id"), sender.get("id")
         if not self.cfg.user_allowed(user_id):
+            self.log(f"ignored message from non-allowlisted user "
+                     f"id={user_id} username=@{sender.get('username')}")
             return
         if chat_id != user_id and chat_id not in set(self.cfg.allowed_chat_ids):
             return
