@@ -1,0 +1,223 @@
+"""Durable file queue: atomic writes, claim leases, dedupe, tombstones.
+
+Layout (compatible with v1 so the worker contract is unchanged):
+  queue/requests/<id>.json   pending work for the agent worker
+  queue/replies/<id>.json    worker answers, delivered by the daemon
+  queue/claims/<id>.claim    lease files; mtime = lease heartbeat
+  queue/outbound/<id>.json   proactive sends (no request needed)
+  queue/failed/<id>.json     poison/undeliverable, parked for inspection
+  queue/media/               downloaded attachments
+  state.json                 {offset, seen_update_ids} (next to queue/)
+  cancelled.json             tombstones so late replies never send
+
+Every JSON write is atomic (tmp + fsync + rename, mode 0600): a crash or
+restart never leaves a torn file, and redelivered updates are deduped by
+update_id so nothing is answered twice.
+"""
+from __future__ import annotations
+
+import fcntl
+import json
+import os
+import time
+import uuid
+from contextlib import contextmanager
+from datetime import datetime, timezone
+from pathlib import Path
+
+SUBDIRS = ("requests", "replies", "claims", "outbound", "failed", "media")
+SEEN_CAP = 2000  # bounded dedupe memory
+
+
+def now_iso() -> str:
+    return datetime.now(timezone.utc).isoformat()
+
+
+def atomic_write(path: Path, obj) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    tmp = path.with_name(f".{path.name}.{uuid.uuid4().hex[:8]}.tmp")
+    fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+    with os.fdopen(fd, "w", encoding="utf-8") as f:
+        json.dump(obj, f, ensure_ascii=False)
+        f.flush()
+        os.fsync(f.fileno())
+    os.replace(tmp, path)
+    try:
+        os.chmod(path, 0o600)
+    except OSError:
+        pass
+
+
+def load_json(path: Path, default=None):
+    try:
+        return json.loads(Path(path).read_text(encoding="utf-8"))
+    except Exception:
+        return default
+
+
+class FileQueue:
+    def __init__(self, queue_dir: Path):
+        self.dir = Path(queue_dir)
+        for d in SUBDIRS:
+            (self.dir / d).mkdir(parents=True, exist_ok=True)
+        self.state_path = self.dir.parent / "state.json"
+        self.cancelled_path = self.dir.parent / "cancelled.json"
+        self._lock_path = self.dir / "claims.lock"
+
+    # -- locking ---------------------------------------------------------
+    @contextmanager
+    def _locked(self):
+        fd = os.open(self._lock_path, os.O_RDWR | os.O_CREAT, 0o600)
+        try:
+            fcntl.flock(fd, fcntl.LOCK_EX)
+            yield
+        finally:
+            fcntl.flock(fd, fcntl.LOCK_UN)
+            os.close(fd)
+
+    # -- requests / replies ----------------------------------------------
+    def request_path(self, rid: str) -> Path:
+        return self.dir / "requests" / f"{rid}.json"
+
+    def reply_path(self, rid: str) -> Path:
+        return self.dir / "replies" / f"{rid}.json"
+
+    def put_request(self, req: dict) -> Path:
+        path = self.request_path(req["id"])
+        atomic_write(path, req)
+        return path
+
+    def pending_requests(self) -> list[Path]:
+        return sorted((self.dir / "requests").glob("*.json"),
+                      key=lambda p: p.stat().st_mtime)
+
+    def pending_replies(self) -> list[Path]:
+        return sorted((self.dir / "replies").glob("*.json"),
+                      key=lambda p: p.stat().st_mtime)
+
+    def pending_outbound(self) -> list[Path]:
+        return sorted((self.dir / "outbound").glob("*.json"),
+                      key=lambda p: p.stat().st_mtime)
+
+    def park_failed(self, path: Path) -> Path:
+        dest = self.dir / "failed" / path.name
+        try:
+            os.replace(path, dest)
+        except OSError:
+            pass
+        return dest
+
+    # -- claims / leases ---------------------------------------------------
+    def claim(self, rid: str, lease_seconds: int) -> bool:
+        """Atomically claim a request. Succeeds if unclaimed, or the lease
+        expired AND no reply exists yet (stale-claim recovery)."""
+        claim = self.dir / "claims" / f"{rid}.claim"
+        with self._locked():
+            if self.reply_path(rid).exists():
+                return False
+            try:
+                fd = os.open(claim, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+                os.close(fd)
+                return True
+            except FileExistsError:
+                pass
+            try:
+                age = time.time() - claim.stat().st_mtime
+            except OSError:
+                return False
+            if age <= lease_seconds:
+                return False
+            # Stale lease: take over by refreshing mtime under the lock.
+            os.utime(claim, None)
+            return True
+
+    def touch_claim(self, rid: str) -> None:
+        try:
+            os.utime(self.dir / "claims" / f"{rid}.claim", None)
+        except OSError:
+            pass
+
+    def release_claim(self, rid: str) -> None:
+        try:
+            (self.dir / "claims" / f"{rid}.claim").unlink()
+        except OSError:
+            pass
+
+    def active_claims(self, lease_seconds: int) -> int:
+        now = time.time()
+        n = 0
+        for p in (self.dir / "claims").glob("*.claim"):
+            try:
+                if now - p.stat().st_mtime <= lease_seconds:
+                    n += 1
+            except OSError:
+                pass
+        return n
+
+    def claim_pending(self, max_workers: int, lease_seconds: int) -> list[str]:
+        """Claim up to (max_workers - active) oldest pending requests.
+        Requests still downloading media (media_pending) are skipped until
+        ready, so the worker never sees a half-filled request."""
+        slots = max_workers - self.active_claims(lease_seconds)
+        claimed: list[str] = []
+        if slots <= 0:
+            return claimed
+        for path in self.pending_requests():
+            if len(claimed) >= slots:
+                break
+            req = load_json(path)
+            if not isinstance(req, dict) or req.get("media_pending"):
+                continue
+            rid = req.get("id") or path.stem
+            if self.is_cancelled(rid):
+                continue
+            if self.claim(rid, lease_seconds):
+                claimed.append(rid)
+        return claimed
+
+    # -- offset + dedupe ---------------------------------------------------
+    def load_state(self) -> dict:
+        state = load_json(self.state_path, {})
+        if not isinstance(state, dict):
+            state = {}
+        state.setdefault("offset", None)
+        if not isinstance(state.get("seen_update_ids"), list):
+            state["seen_update_ids"] = []
+        return state
+
+    def save_state(self, offset: int, seen: list[int]) -> None:
+        atomic_write(self.state_path,
+                     {"offset": offset, "seen_update_ids": seen[-SEEN_CAP:]})
+
+    # -- cancellation tombstones -------------------------------------------
+    def _cancelled(self) -> list[str]:
+        data = load_json(self.cancelled_path, [])
+        return data if isinstance(data, list) else []
+
+    def is_cancelled(self, rid: str) -> bool:
+        return rid in self._cancelled()
+
+    def add_cancelled(self, rids: list[str]) -> None:
+        with self._locked():
+            cur = self._cancelled()
+            for rid in rids:
+                if rid not in cur:
+                    cur.append(rid)
+            atomic_write(self.cancelled_path, cur[-1000:])
+
+    def cancel_all(self, chat_id=None) -> int:
+        """Tombstone + remove pending requests (optionally one chat)."""
+        rids = []
+        for path in self.pending_requests():
+            req = load_json(path, {})
+            if chat_id is not None and req.get("chat_id") != chat_id:
+                continue
+            rids.append(req.get("id") or path.stem)
+            try:
+                path.unlink()
+            except OSError:
+                pass
+            self.release_claim(req.get("id") or path.stem)
+        if rids:
+            self.add_cancelled(rids)
+        return len(rids)

@@ -1,0 +1,145 @@
+"""Typed, validated bridge configuration.
+
+Config is a JSON file (default: <repo>/config.json, gitignored) plus the
+TELEGRAM_BOT_TOKEN environment override. Validation is loud: every problem
+is listed at startup instead of failing silently later. The token may be a
+raw Bot API token (``<digits>:<35 chars>``) or a Muse credential surrogate
+(``hsurr:...``); both are accepted everywhere, no string patching needed.
+"""
+from __future__ import annotations
+
+import json
+import os
+import re
+from dataclasses import dataclass, field
+from pathlib import Path
+
+REPO = Path(__file__).resolve().parent.parent
+TOKEN_RE = re.compile(r"(\d+:[\w-]{30,}|hsurr:[\w:.-]+)")
+
+DEFAULT_COMMANDS = [
+    {"command": "start", "description": "Start"},
+    {"command": "help", "description": "Help"},
+    {"command": "status", "description": "Bridge status"},
+    {"command": "ping", "description": "Ping the bridge"},
+    {"command": "cancel", "description": "Cancel queued requests"},
+]
+
+
+class ConfigError(SystemExit):
+    """Fatal configuration problem; message lists every error."""
+
+
+@dataclass
+class Config:
+    allowed_user_ids: list[int] = field(default_factory=list)
+    allowed_chat_ids: list[int] = field(default_factory=list)
+    bot_token: str = ""
+    queue_dir: str = "./queue"
+    attachment_root: str = "outbox"
+    rich_rtl: bool = False
+    thinking_text: str = "thinking..."
+    typing_indicator: bool = True
+    history_limit: int = 4
+    history_char_cap: int = 600
+    max_download_mb: int = 20
+    max_upload_mb: int = 50
+    max_workers: int = 2
+    claim_lease_seconds: int = 300
+    poll_timeout_seconds: int = 25
+    bot_commands: list[dict] = field(default_factory=lambda: list(DEFAULT_COMMANDS))
+    # Directory the config file lives in; relative paths resolve from here.
+    base_dir: Path = REPO
+
+    # -- derived paths -------------------------------------------------
+    @property
+    def queue_path(self) -> Path:
+        p = Path(self.queue_dir).expanduser()
+        return p if p.is_absolute() else (self.base_dir / p)
+
+    @property
+    def attachment_path(self) -> Path:
+        p = Path(self.attachment_root).expanduser()
+        return (p if p.is_absolute() else (self.base_dir / p)).resolve()
+
+    def chat_allowed(self, chat_id) -> bool:
+        """Outbound/action chats: allowed chats + allowed users' private
+        chats (chat_id == user_id). Empty allowed_chat_ids = private only."""
+        return (
+            isinstance(chat_id, int)
+            and not isinstance(chat_id, bool)
+            and chat_id in set(self.allowed_chat_ids) | set(self.allowed_user_ids)
+        )
+
+    def user_allowed(self, user_id) -> bool:
+        return isinstance(user_id, int) and user_id in set(self.allowed_user_ids)
+
+
+_KNOWN = {f for f in Config.__dataclass_fields__} - {"base_dir"}
+
+
+def load_config(path: str | Path | None = None) -> Config:
+    """Load + validate config. Missing file -> defaults (validation then
+    fails loudly); malformed JSON is fatal, never a silent fallback."""
+    cfg_path = Path(path or os.environ.get("BRIDGE_CONFIG") or REPO / "config.json")
+    data: dict = {}
+    if cfg_path.exists():
+        try:
+            data = json.loads(cfg_path.read_text(encoding="utf-8"))
+        except Exception as e:
+            raise ConfigError(
+                f"FATAL: config {cfg_path} is not valid JSON: {e}. "
+                "Fix it (see config.example.json) and restart.")
+        if not isinstance(data, dict):
+            raise ConfigError(f"FATAL: config {cfg_path} must contain a JSON object.")
+        unknown = sorted(set(data) - _KNOWN)
+        if unknown:
+            print(f"WARNING: unknown config keys ignored: {unknown}", flush=True)
+        data = {k: v for k, v in data.items() if k in _KNOWN}
+    cfg = Config(**data, base_dir=cfg_path.resolve().parent)
+    cfg.bot_token = os.environ.get("TELEGRAM_BOT_TOKEN") or cfg.bot_token or ""
+    validate(cfg)
+    return cfg
+
+
+def validate(cfg: Config) -> Config:
+    errs: list[str] = []
+    if not isinstance(cfg.bot_token, str) or not TOKEN_RE.fullmatch(cfg.bot_token or ""):
+        errs.append(
+            "bot_token missing/placeholder/malformed: set TELEGRAM_BOT_TOKEN "
+            "(preferred) or config bot_token; a raw token '<digits>:<30+ chars>' "
+            "or a Muse credential surrogate 'hsurr:...' both work")
+    for key in ("allowed_user_ids", "allowed_chat_ids"):
+        v = getattr(cfg, key)
+        if not isinstance(v, list) or any(
+                not isinstance(x, int) or isinstance(x, bool) for x in v):
+            errs.append(f"{key} must be a list of integer ids (use 123, not \"123\")")
+    if isinstance(cfg.allowed_user_ids, list) and not cfg.allowed_user_ids:
+        errs.append("allowed_user_ids must be non-empty (your numeric Telegram user id)")
+    for key in ("queue_dir", "attachment_root"):
+        v = getattr(cfg, key)
+        if not isinstance(v, str) or not v.strip():
+            errs.append(f"{key} must be a non-empty string")
+    if not isinstance(cfg.thinking_text, str):
+        errs.append("thinking_text must be a string (empty disables the placeholder)")
+    for key, lo, hi in (("history_limit", 0, 100), ("history_char_cap", 0, 100000),
+                        ("max_download_mb", 1, 100), ("max_upload_mb", 1, 200),
+                        ("max_workers", 1, 32), ("claim_lease_seconds", 60, 86400),
+                        ("poll_timeout_seconds", 0, 50)):
+        v = getattr(cfg, key)
+        if not isinstance(v, int) or isinstance(v, bool) or not lo <= v <= hi:
+            errs.append(f"{key} must be an integer in [{lo}, {hi}]")
+    for key in ("rich_rtl", "typing_indicator"):
+        if not isinstance(getattr(cfg, key), bool):
+            errs.append(f"{key} must be true or false")
+    bc = cfg.bot_commands
+    if not isinstance(bc, list) or any(
+            not isinstance(c, dict)
+            or not re.fullmatch(r"[a-z0-9_]{1,32}", str(c.get("command", "")))
+            or not isinstance(c.get("description"), str)
+            or not 1 <= len(c["description"]) <= 256 for c in bc):
+        errs.append("bot_commands must be [{command: [a-z0-9_]{1,32}, "
+                    "description: 1-256 chars}]")
+    if errs:
+        raise ConfigError("FATAL: invalid bridge config:\n- " + "\n- ".join(errs))
+    return cfg
