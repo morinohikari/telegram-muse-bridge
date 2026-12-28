@@ -27,14 +27,18 @@
         }
     ],
     "bot_token": "PUT_YOUR_BOT_TOKEN_HERE_OR_USE_TELEGRAM_BOT_TOKEN_ENV",
+    "callback_ack_text": "",
     "claim_lease_seconds": 300,
     "history_char_cap": 600,
     "history_limit": 4,
     "max_download_mb": 20,
     "max_upload_mb": 50,
     "max_workers": 2,
+    "multi_user": false,
+    "owner_user_id": null,
     "poll_timeout_seconds": 25,
     "queue_dir": "./queue",
+    "queue_reactions": true,
     "rich_rtl": false,
     "thinking_text": "thinking...",
     "typing_indicator": true
