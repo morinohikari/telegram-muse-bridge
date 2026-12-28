@@ -70,20 +70,41 @@ def detect_lang(text: str) -> str:
     return "fa" if re.search(r"[؀-ۿ]", text) else "en"
 
 
-# Voice presets: (label_fa, label_en, fa model stem, en model stem,
-# pitch factor, tempo factor). Pitch/tempo are ffmpeg post-processing,
-# so cute/anime/cinematic are *inspired* presets, never clones of real
-# actors or characters.
+# Voice presets: (label_fa, label_en). Real Persian voices, no
+# pitch-shifted stand-ins (the old Piper presets all sounded male):
+# - voca_female/voca_male: tiny-voca-persian (Apache-2.0 lineage)
+# - parisa/mana: tiny-ava v2 Persian female (CC BY 4.0 — credit
+#   Mehdi Allahyari / OncillaAI, see README)
+# - maya: tiny-ava v2 English female (CC BY 4.0, same credit)
+# Persian text is spoken as Persian; English stays English (Maya).
+# Synthesis runs in fa_voice.py under the fa-tts venv; Piper
+# remains the fallback when the fa models are not installed.
 VOICE_PRESETS = {
-    "male": ("مرد", "Male", "fa_IR-amir", "en_US-ryan", 1.0, 1.0),
-    "female": ("زن", "Female", "fa_IR-gyro", "en_US-amy", 1.0, 1.0),
-    "cute": ("کیوت", "Cute", "fa_IR-magnoliasis", "en_US-amy", 1.30, 1.05),
-    "anime": ("انیمه‌ای", "Anime", "fa_IR-magnoliasis", "en_US-amy", 1.55, 1.08),
-    "cinematic": ("سینمایی عمیق", "Deep cinematic", "fa_IR-amir",
-                  "en_US-ryan", 0.82, 0.92),
-    "narrator": ("راوی", "Narrator", "fa_IR-amir", "en_US-ryan", 0.92, 0.97),
+    "parisa": ("پریسا (زن فارسی)", "Parisa (Persian female)"),
+    "mana": ("مانا (زن فارسی)", "Mana (Persian female)"),
+    "voca_female": ("زن فارسی ۲", "Persian female 2"),
+    "voca_male": ("مرد فارسی", "Persian male"),
+    "maya": ("مایا (زن انگلیسی)", "Maya (English female)"),
 }
-DEFAULT_PRESET = "male"
+DEFAULT_PRESET = "parisa"
+
+
+def _fa_python() -> Path | None:
+    env = os.environ.get("BRIDGE_TTS_FA_PYTHON")
+    cands = [Path(env).expanduser()] if env else []
+    cands += [REPO / ".tts" / "fa-venv" / "bin" / "python",
+              REPO.parent / ".bridge-tts" / "fa-venv" / "bin" / "python"]
+    return next((c for c in cands if c.exists()), None)
+
+
+def _fa_available() -> bool:
+    if _fa_python() is None:
+        return False
+    dirs = []
+    if os.environ.get("BRIDGE_TTS_FA_DIR"):
+        dirs.append(Path(os.environ["BRIDGE_TTS_FA_DIR"]).expanduser())
+    dirs += [REPO / ".tts" / "fa", REPO.parent / ".bridge-tts" / "fa"]
+    return any((d / "ava" / "tiny-ava-v2.onnx").exists() for d in dirs)
 
 
 def _voices_dirs():
@@ -91,13 +112,6 @@ def _voices_dirs():
 
 
 def _piper_model(preset: str = DEFAULT_PRESET, lang: str = "fa") -> Path | None:
-    info = VOICE_PRESETS.get(preset) or VOICE_PRESETS[DEFAULT_PRESET]
-    stem = info[2] if lang == "fa" else info[3]
-    for voices in _voices_dirs():
-        if voices.is_dir():
-            hits = sorted(voices.glob(stem + "*.onnx"))
-            if hits:
-                return hits[0]
     env = os.environ.get("BRIDGE_TTS_PIPER_MODEL")
     if env and Path(env).expanduser().exists():
         return Path(env).expanduser()
@@ -127,6 +141,8 @@ def backend_status() -> dict:
         return {"backend": "off", "detail": "BRIDGE_TTS_BACKEND=off"}
     if os.environ.get("BRIDGE_TTS_CMD"):
         return {"backend": "command", "detail": "BRIDGE_TTS_CMD set"}
+    if _fa_available():
+        return {"backend": "fa", "detail": "tiny-voca + tiny-ava Persian voices"}
     model, cmd = _piper_model(), _piper_cmd()
     if model and cmd:
         return {"backend": "piper", "detail": f"model {model.name}"}
@@ -138,19 +154,22 @@ def backend_status() -> dict:
 
 
 def _to_opus(src: Path, dest: Path, pitch: float = 1.0,
-             tempo: float = 1.0) -> Path:
+             tempo: float = 1.0, extra: str = "") -> Path:
     if dest.suffix == ".ogg" and shutil.which("ffmpeg"):
         filt = []
-        if pitch != 1.0:
-            # Shift pitch, keep duration: resample trick + tempo fix.
-            filt.append(f"asetrate=22050*{pitch},aresample=22050,"
-                        f"atempo={tempo / pitch:.4f}")
-        elif tempo != 1.0:
-            filt.append(f"atempo={tempo}")
+        if pitch != 1.0 or tempo != 1.0:
+            # Rubberband: formant-preserved pitch shift (natural voice,
+            # not chipmunk) plus independent tempo.
+            filt.append(f"rubberband=pitch={pitch}:tempo={tempo}:"
+                        "formant=preserved")
+        if extra:
+            filt.append(extra)
+        if filt:
+            filt.append("aresample=48000")  # loudnorm upsamples to 192k
         args = ["ffmpeg", "-y", "-v", "error", "-i", str(src)]
         if filt:
             args += ["-af", ",".join(filt)]
-        args += ["-c:a", "libopus", "-b:a", "32k", str(dest)]
+        args += ["-ar", "48000", "-ac", "1", "-c:a", "libopus", "-b:a", "48k", str(dest)]
         r = subprocess.run(args, capture_output=True, timeout=120)
         if r.returncode == 0 and dest.exists() and dest.stat().st_size > 0:
             return dest
@@ -184,18 +203,36 @@ def synthesize(text: str, dest: Path, lang: str | None = None,
                 return TtsResult(False, backend=backend,
                                  detail=(r.stderr or "command failed")[:200])
             return TtsResult(True, dest, backend)
+        if backend == "fa":
+            wav = dest.with_suffix(".wav")
+            preset = preset if preset in VOICE_PRESETS else DEFAULT_PRESET
+            r = subprocess.run(
+                [str(_fa_python()), str(REPO / "fa_voice.py"),
+                 preset, lang, str(wav)],
+                input=spoken, capture_output=True, text=True,
+                timeout=timeout)
+            if r.returncode != 0 or not wav.exists() \
+                    or wav.stat().st_size == 0:
+                return TtsResult(False, backend=backend,
+                                 detail=(r.stderr or "fa tts failed")[:200])
+            out = _to_opus(wav, dest, extra="loudnorm=I=-16:TP=-1.5")
+            wav.unlink(missing_ok=True)
+            return TtsResult(True, out, backend)
         if backend == "piper":
             wav = dest.with_suffix(".wav")
             r = subprocess.run(
-                _piper_cmd() + ["-m", str(_piper_model(preset, lang)), "-f", str(wav)],
+                _piper_cmd() + ["-m", str(_piper_model(preset, lang)),
+                                "--noise-scale", "0.55",
+                                "--noise-w-scale", "0.8",
+                                "--sentence-silence", "0.25",
+                                "-f", str(wav)],
                 input=spoken, capture_output=True, text=True,
                 timeout=timeout)
             if r.returncode != 0 or not wav.exists() \
                     or wav.stat().st_size == 0:
                 return TtsResult(False, backend=backend,
                                  detail=(r.stderr or "piper failed")[:200])
-            info = VOICE_PRESETS.get(preset) or VOICE_PRESETS[DEFAULT_PRESET]
-            out = _to_opus(wav, dest, info[4], info[5])
+            out = _to_opus(wav, dest)
             wav.unlink(missing_ok=True)
             return TtsResult(True, out, backend)
         if backend == "muse":
