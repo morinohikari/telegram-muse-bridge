@@ -32,7 +32,8 @@ from .interactions import (context_instruction,
 from .queue import FileQueue, atomic_write, load_json, now_iso
 from .telegram import TelegramClient, scrub
 from .textutil import rtl_wrap, split_text, truncate_caption
-from .tts import synthesize, wants_voice_reply
+from .tts import VOICE_PRESETS, synthesize, wants_voice_reply
+from .voice_prefs import VoicePrefs
 
 MEDIA_KINDS = ("photo", "voice", "audio", "video", "animation",
                "document", "video_note", "sticker")
@@ -48,6 +49,7 @@ class Daemon:
     def __init__(self, cfg: Config, client: TelegramClient | None = None):
         self.cfg = cfg
         self.queue = FileQueue(cfg.queue_path)
+        self.voice_prefs = VoicePrefs(cfg.queue_path.parent / "voice_prefs.json")
         self.base = cfg.base_dir
         self.log_path = self.base / "daemon.log"
         self.heartbeat_path = self.base / "heartbeat"
@@ -197,8 +199,22 @@ class Daemon:
                      f"id={sender.get('id')} username=@{sender.get('username')}")
             self._answer_callback(cq.get("id"))
             return
-        self._answer_callback(cq.get("id"), self.cfg.callback_ack_text)
         data = cq.get("data") or ""
+        if data.startswith("voice:"):
+            preset = data.split(":", 1)[1]
+            if self.voice_prefs.set(sender.get("id"), preset):
+                label = VOICE_PRESETS[preset][0]
+                self._answer_callback(cq.get("id"), f"صدا: {label} ✅")
+                if chat_id is not None:
+                    self.send_text(chat_id, f"صدای جواب ویس شد: {label} 🎙️",
+                                   m.get("message_thread_id"))
+                    sample = {"id": "voice-sample", "user_id": sender.get("id")}
+                    self._deliver_voice(chat_id, "سلام موری، این صدای جدید منه",
+                                        m.get("message_thread_id"), sample, None)
+            else:
+                self._answer_callback(cq.get("id"))
+            return
+        self._answer_callback(cq.get("id"), self.cfg.callback_ack_text)
         callback = {"id": cq.get("id"), "data": data,
                     "inline_message_id": cq.get("inline_message_id"),
                     "message_id": m.get("message_id"),
@@ -287,8 +303,11 @@ class Daemon:
         if cmd in ("/start", "/help"):
             self.send_text(chat_id,
                            "Hi 👋 Send a message, photo, voice, video or file.\n"
-                           "/status bridge status\n/ping ping\n"
+                           "/status bridge status\n/ping ping\n/voice choose voice\n"
                            "/cancel cancel the queue", thread)
+            return
+        if cmd == "/voice":
+            self.send_voice_menu(chat_id, user_id, thread)
             return
         if cmd == "/ping":
             self.send_text(chat_id, "pong 🗿", thread, msg.get("message_id"))
@@ -311,6 +330,20 @@ class Daemon:
                                  daemon=True).start()
             return
         self._queue_request(msg, rid, None)
+
+    def send_voice_menu(self, chat_id, user_id, thread=None) -> None:
+        current = self.voice_prefs.get(user_id)
+        rows, row = [], []
+        for key, (fa, en, *_rest) in VOICE_PRESETS.items():
+            mark = "✅ " if key == current else ""
+            row.append({"text": f"{mark}{fa} · {en}",
+                        "callback_data": f"voice:{key}"})
+            if len(row) == 2:
+                rows.append(row); row = []
+        if row:
+            rows.append(row)
+        self.send_text(chat_id, "صدای جواب ویس رو انتخاب کن 🎙️",
+                       thread, reply_markup={"inline_keyboard": rows})
 
     def status_text(self) -> str:
         q = len(self.queue.pending_requests())
@@ -586,7 +619,7 @@ class Daemon:
         """Speak the reply as a voice note. False -> caller sends text."""
         rid = req.get("id") or "outbound"
         dest = self.cfg.attachment_path / f"voice-{rid}.ogg"
-        res = synthesize(text, dest)
+        res = synthesize(text, dest, preset=self.voice_prefs.get(req.get("user_id")))
         if not res.ok:
             self.log(f"voice reply TTS unavailable ({res.backend}: "
                      f"{res.detail}); sending text")

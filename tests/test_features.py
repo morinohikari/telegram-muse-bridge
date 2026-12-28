@@ -429,4 +429,21 @@ def test_voice_reply():
     assert detect_lang("سلام") == "fa" and detect_lang("hi") == "en"
     print("voice-reply checks ok")
 test_voice_reply()
+
+
+def test_voice_presets_and_prefs(tmp_path=None):
+    from bridge.tts import VOICE_PRESETS
+    from bridge.voice_prefs import VoicePrefs
+    assert {"male", "female", "cute", "anime", "cinematic",
+            "narrator"} <= set(VOICE_PRESETS)
+    import tempfile
+    from pathlib import Path
+    with tempfile.TemporaryDirectory() as d:
+        prefs = VoicePrefs(Path(d) / "voice_prefs.json")
+        assert prefs.get(1) == "male"
+        assert prefs.set(1, "anime") and prefs.get(1) == "anime"
+        assert not prefs.set(1, "nope") and prefs.get(1) == "anime"
+        assert prefs.get(2) == "male"  # per-user isolation
+
+test_voice_presets_and_prefs()
 print(f"ALL PASS ({PASS} checks)")
