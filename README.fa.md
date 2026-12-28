@@ -215,4 +215,4 @@ README.md            نسخه‌ی انگلیسی
 
 ## لایسنس
 
-ساخته‌ی Mori. لایسنس MIT — [LICENSE](LICENSE) رو ببین.
+لایسنس MIT — [LICENSE](LICENSE) رو ببین.

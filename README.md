@@ -262,4 +262,4 @@ queue contents, or logs.
 
 ## Licence
 
-Built by Mori. MIT licence — see [LICENSE](LICENSE).
+MIT licence — see [LICENSE](LICENSE).
