@@ -12,4 +12,4 @@ and may be a Muse credential surrogate (``hsurr:...``) instead of a raw
 token. Surrogates are first-class: see bridge.telegram.build_url.
 """
 
-__version__ = "2.0.0"
+__version__ = "2.1.0"

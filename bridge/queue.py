@@ -205,12 +205,16 @@ class FileQueue:
                     cur.append(rid)
             atomic_write(self.cancelled_path, cur[-1000:])
 
-    def cancel_all(self, chat_id=None) -> int:
-        """Tombstone + remove pending requests (optionally one chat)."""
+    def cancel_all(self, chat_id=None, user_id=None) -> int:
+        """Tombstone + remove pending requests (optionally one chat,
+        optionally only one user's requests within it — multi-user
+        chats must not let one person cancel another's work)."""
         rids = []
         for path in self.pending_requests():
             req = load_json(path, {})
             if chat_id is not None and req.get("chat_id") != chat_id:
+                continue
+            if user_id is not None and req.get("user_id") != user_id:
                 continue
             rids.append(req.get("id") or path.stem)
             try:

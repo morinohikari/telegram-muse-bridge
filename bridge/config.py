@@ -34,6 +34,16 @@ class ConfigError(SystemExit):
 class Config:
     allowed_user_ids: list[int] = field(default_factory=list)
     allowed_chat_ids: list[int] = field(default_factory=list)
+    # Multi-user is opt-in: by default exactly ONE allowed user (the
+    # owner) is accepted and a longer allowlist is a fatal config error,
+    # so adding a second person can never happen by accident. With
+    # multi_user=true every allowed user may queue work, but only the
+    # owner gets /status and chat-wide /cancel; requests carry
+    # user_id/is_owner so the worker can tell people apart.
+    multi_user: bool = False
+    owner_user_id: int | None = None  # default: first allowed_user_ids
+    queue_reactions: bool = True     # queue message_reaction updates
+    callback_ack_text: str = ""      # toast shown when a button is tapped
     bot_token: str = ""
     queue_dir: str = "./queue"
     attachment_root: str = "outbox"
@@ -72,7 +82,17 @@ class Config:
         )
 
     def user_allowed(self, user_id) -> bool:
-        return isinstance(user_id, int) and user_id in set(self.allowed_user_ids)
+        return (isinstance(user_id, int) and not isinstance(user_id, bool)
+                and user_id in set(self.allowed_user_ids))
+
+    @property
+    def owner_id(self) -> int | None:
+        if self.owner_user_id is not None:
+            return self.owner_user_id
+        return self.allowed_user_ids[0] if self.allowed_user_ids else None
+
+    def is_owner(self, user_id) -> bool:
+        return user_id is not None and user_id == self.owner_id
 
 
 _KNOWN = {f for f in Config.__dataclass_fields__} - {"base_dir"}
@@ -116,6 +136,27 @@ def validate(cfg: Config) -> Config:
             errs.append(f"{key} must be a list of integer ids (use 123, not \"123\")")
     if isinstance(cfg.allowed_user_ids, list) and not cfg.allowed_user_ids:
         errs.append("allowed_user_ids must be non-empty (your numeric Telegram user id)")
+    if isinstance(cfg.allowed_user_ids, list) and all(
+            isinstance(x, int) and not isinstance(x, bool)
+            for x in cfg.allowed_user_ids):
+        if any(x <= 0 for x in cfg.allowed_user_ids):
+            errs.append("allowed_user_ids must be positive (Telegram user ids are)")
+        if len(set(cfg.allowed_user_ids)) != len(cfg.allowed_user_ids):
+            errs.append("allowed_user_ids contains duplicates")
+        if len(cfg.allowed_user_ids) > 1 and cfg.multi_user is not True:
+            errs.append(
+                "allowed_user_ids has more than one user but multi_user is "
+                "not true: the bridge is single-user by default; set "
+                "\"multi_user\": true to opt in to multiple users")
+    if cfg.owner_user_id is not None and (
+            not isinstance(cfg.owner_user_id, int)
+            or isinstance(cfg.owner_user_id, bool)
+            or (isinstance(cfg.allowed_user_ids, list)
+                and cfg.owner_user_id not in cfg.allowed_user_ids)):
+        errs.append("owner_user_id must be one of allowed_user_ids")
+    if not isinstance(cfg.callback_ack_text, str) \
+            or len(cfg.callback_ack_text) > 200:
+        errs.append("callback_ack_text must be a string of <=200 chars")
     for key in ("queue_dir", "attachment_root"):
         v = getattr(cfg, key)
         if not isinstance(v, str) or not v.strip():
@@ -129,7 +170,8 @@ def validate(cfg: Config) -> Config:
         v = getattr(cfg, key)
         if not isinstance(v, int) or isinstance(v, bool) or not lo <= v <= hi:
             errs.append(f"{key} must be an integer in [{lo}, {hi}]")
-    for key in ("rich_rtl", "typing_indicator"):
+    for key in ("rich_rtl", "typing_indicator", "multi_user",
+                "queue_reactions"):
         if not isinstance(getattr(cfg, key), bool):
             errs.append(f"{key} must be true or false")
     bc = cfg.bot_commands

@@ -25,6 +25,10 @@ import uuid
 from pathlib import Path
 
 from .config import Config, load_config
+from .interactions import (context_instruction,
+                           extract_forward_context, extract_reply_context,
+                           normalize_inline_keyboard, parse_reaction_spec,
+                           reaction_brief, reaction_diff, user_brief)
 from .queue import FileQueue, atomic_write, load_json, now_iso
 from .telegram import TelegramClient, scrub
 from .textutil import rtl_wrap, split_text, truncate_caption
@@ -34,7 +38,8 @@ MEDIA_KINDS = ("photo", "voice", "audio", "video", "animation",
 EXT_BY_KIND = {"photo": ".jpg", "voice": ".ogg", "audio": ".mp3",
                "video": ".mp4", "animation": ".mp4", "video_note": ".mp4",
                "sticker": ".webp", "document": ""}
-ALLOWED_UPDATES = ["message", "edited_message", "callback_query"]
+ALLOWED_UPDATES = ["message", "edited_message", "callback_query",
+                   "message_reaction", "message_reaction_count"]
 MAX_DELIVERY_ATTEMPTS = 8
 
 
@@ -77,19 +82,27 @@ class Daemon:
             pass
 
     # -- sending -----------------------------------------------------------
-    def send_text(self, chat_id: int, text: str, thread=None, reply_to=None) -> bool:
+    def send_text(self, chat_id: int, text: str, thread=None, reply_to=None,
+                  reply_markup=None) -> int | None:
+        """Send (split if long); inline keyboard rides the LAST chunk,
+        quote-reply the first. Returns the last message_id, None on
+        failure (truthy/falsy like the old bool)."""
         if self.cfg.rich_rtl:
             text = rtl_wrap(text)
-        ok = True
-        for i, chunk in enumerate(split_text(text)):
+        chunks = split_text(text)
+        last_id = None
+        for i, chunk in enumerate(chunks):
+            kwargs = {}
+            if reply_markup is not None and i == len(chunks) - 1:
+                kwargs["reply_markup"] = reply_markup
             r = self.client.send_message(
                 chat_id, chunk, thread=thread,
-                reply_to=reply_to if i == 0 else None)
+                reply_to=reply_to if i == 0 else None, **kwargs)
             if not r.get("ok"):
                 self.log(f"sendMessage failed chat={chat_id}: {r.get('description')}")
-                ok = False
-                break
-        return ok
+                return None
+            last_id = (r.get("result") or {}).get("message_id") or last_id
+        return last_id or True  # sent, even if a client omitted the id
 
     def validate_attachment(self, file_path) -> tuple[Path | None, str | None]:
         """Attachments may only come from attachment_root; config/log/queue
@@ -153,15 +166,97 @@ class Daemon:
         elif upd.get("edited_message"):
             self.log("ignored edited message (edits do not retrigger)")
         elif upd.get("callback_query"):
-            cq = upd["callback_query"]
-            self.client.call("answerCallbackQuery",
-                             {"callback_query_id": cq.get("id")},
+            self.handle_callback(upd["callback_query"])
+        elif upd.get("message_reaction"):
+            self.handle_reaction(upd["message_reaction"])
+        elif upd.get("message_reaction_count"):
+            # Anonymous aggregate (channels): no user to allowlist-check,
+            # so it can never queue work. Log only.
+            rc = upd["message_reaction_count"]
+            self.log(f"reaction count chat={(rc.get('chat') or {}).get('id')} "
+                     f"msg={rc.get('message_id')} (anonymous, not queued)")
+
+    def _chat_gate(self, user_id, chat_id) -> bool:
+        """Allowlisted user, in their private chat or an allowed chat.
+        chat_id None (inline-mode callback) passes on user alone."""
+        if not self.cfg.user_allowed(user_id):
+            return False
+        return chat_id is None or chat_id == user_id \
+            or chat_id in set(self.cfg.allowed_chat_ids)
+
+    def handle_callback(self, cq: dict) -> None:
+        """Inline-button tap: ack immediately (stops the spinner; the
+        worker's real answer follows as a normal reply/edit), then queue
+        an enriched request. Strangers get a silent ack, never work."""
+        sender = cq.get("from") or {}
+        m = cq.get("message") or {}
+        chat_id = (m.get("chat") or {}).get("id")
+        if not self._chat_gate(sender.get("id"), chat_id):
+            self.log(f"ignored callback from non-allowlisted user "
+                     f"id={sender.get('id')} username=@{sender.get('username')}")
+            self._answer_callback(cq.get("id"))
+            return
+        self._answer_callback(cq.get("id"), self.cfg.callback_ack_text)
+        data = cq.get("data") or ""
+        callback = {"id": cq.get("id"), "data": data,
+                    "inline_message_id": cq.get("inline_message_id"),
+                    "message_id": m.get("message_id"),
+                    "message_text": (m.get("text") or m.get("caption")
+                                     or "")[:600]}
+        self._queue_generic(
+            "callback_query", sender.get("id"), chat_id,
+            m.get("message_thread_id"), data, cq, m.get("message_id"),
+            extra={"callback": callback, "username": sender.get("username"),
+                   "instruction": f"Inline button pressed: "
+                                  f"callback_data={data!r} on message "
+                                  f"{m.get('message_id')}."})
+
+    def _answer_callback(self, callback_id, text: str = "") -> None:
+        if not callback_id:
+            return
+        answer = getattr(self.client, "answer_callback_query", None)
+        if answer is not None:
+            answer(callback_id, text=text or None)
+        else:  # minimal custom client
+            payload = {"callback_query_id": callback_id}
+            if text:
+                payload["text"] = text[:200]
+            self.client.call("answerCallbackQuery", payload,
                              timeout=10, retries=0)
-            m = cq.get("message") or {}
-            self._queue_generic("callback_query", (cq.get("from") or {}).get("id"),
-                                (m.get("chat") or {}).get("id"),
-                                m.get("message_thread_id"), cq.get("data") or "",
-                                cq, m.get("message_id"))
+
+    def handle_reaction(self, mr: dict) -> None:
+        """A user changed their reaction. Queued lightweight (no typing
+        or thinking placeholder) unless queue_reactions=false. Anonymous
+        actor_chat reactions cannot be allowlist-verified: ignored."""
+        sender = mr.get("user") or {}
+        chat_id = (mr.get("chat") or {}).get("id")
+        if not sender.get("id"):
+            self.log("ignored anonymous reaction (no user to allowlist)")
+            return
+        if not self._chat_gate(sender.get("id"), chat_id):
+            self.log(f"ignored reaction from non-allowlisted user "
+                     f"id={sender.get('id')} username=@{sender.get('username')}")
+            return
+        diff = reaction_diff(mr.get("old_reaction"), mr.get("new_reaction"))
+        if not self.cfg.queue_reactions:
+            self.log(f"reaction (not queued) chat={chat_id} "
+                     f"msg={mr.get('message_id')} {diff}")
+            return
+        added = [r for r in diff["added"] if isinstance(r, str)]
+        removed = [r for r in diff["removed"] if isinstance(r, str)]
+        text = (" ".join(added) if added
+                else f"removed {' '.join(removed)}".strip())
+        reaction = {"message_id": mr.get("message_id"), "date": mr.get("date"),
+                    "old": reaction_brief(mr.get("old_reaction")),
+                    "new": reaction_brief(mr.get("new_reaction")), **diff}
+        self._queue_generic(
+            "message_reaction", sender.get("id"), chat_id, None, text, mr,
+            mr.get("message_id"), thinking=False,
+            extra={"reaction": reaction, "username": sender.get("username"),
+                   "instruction": f"User reacted to message "
+                                  f"{mr.get('message_id')}: added "
+                                  f"{diff['added']}, removed "
+                                  f"{diff['removed']}."})
 
     def handle_message(self, msg: dict) -> None:
         chat = msg.get("chat") or {}
@@ -175,9 +270,16 @@ class Daemon:
             return
         thread = msg.get("message_thread_id")
         text = (msg.get("text") or msg.get("caption") or "").strip()
-        cmd = text.split()[0].split("@")[0].lower() if text.startswith("/") else ""
+        # A forwarded "/status" is someone else's text, not a command:
+        # it queues as a normal (forward-labelled) message instead.
+        forwarded = extract_forward_context(msg) is not None
+        cmd = (text.split()[0].split("@")[0].lower()
+               if text.startswith("/") and not forwarded else "")
         if cmd == "/cancel":
-            n = self.queue.cancel_all(chat_id)
+            # Owner cancels the whole chat; anyone else only their own
+            # requests (multi-user chats: no cancelling each other).
+            scope = None if self.cfg.is_owner(user_id) else user_id
+            n = self.queue.cancel_all(chat_id, user_id=scope)
             self.send_text(chat_id, f"Cancelled {n} queued request(s)." if n
                            else "Queue is empty.", thread, msg.get("message_id"))
             return
@@ -191,6 +293,10 @@ class Daemon:
             self.send_text(chat_id, "pong 🗿", thread, msg.get("message_id"))
             return
         if cmd == "/status":
+            if not self.cfg.is_owner(user_id):
+                self.send_text(chat_id, "Bridge status is owner-only.",
+                               thread, msg.get("message_id"))
+                return
             self.send_text(chat_id, self.status_text(), thread)
             return
         rid = str(uuid.uuid4())
@@ -209,12 +315,14 @@ class Daemon:
         q = len(self.queue.pending_requests())
         r = len(self.queue.pending_replies())
         up = int(time.time() - self.started_at)
-        return (f"Bridge OK. Queued: {q}, replies pending: {r}, "
+        mode = (f"multi-user ({len(self.cfg.allowed_user_ids)} users)"
+                if self.cfg.multi_user else "single-user")
+        return (f"Bridge OK ({mode}). Queued: {q}, replies pending: {r}, "
                 f"active claims: {self.queue.active_claims(self.cfg.claim_lease_seconds)}, "
                 f"uptime: {up // 3600}h {(up % 3600) // 60}m.")
 
     def _queue_generic(self, kind, user_id, chat_id, thread, text, raw,
-                       message_id=None) -> bool:
+                       message_id=None, extra=None, thinking=True) -> bool:
         if not self.cfg.user_allowed(user_id):
             return False
         if chat_id is not None and not self.cfg.chat_allowed(chat_id):
@@ -222,12 +330,13 @@ class Daemon:
             return False
         rid = str(uuid.uuid4())
         req = {"id": rid, "kind": kind, "chat_id": chat_id, "user_id": user_id,
+               "is_owner": self.cfg.is_owner(user_id),
                "message_id": message_id, "message_thread_id": thread,
                "text": text or "", "history": [], "instruction": "",
                "media": None, "input_kinds": [kind], "raw": raw,
-               "created_at": now_iso()}
+               "created_at": now_iso(), **(extra or {})}
         self.queue.put_request(req)
-        if chat_id is not None:
+        if thinking and chat_id is not None:
             self.send_thinking(rid, chat_id, thread)
         self.log(f"queued {kind} {rid}")
         return True
@@ -237,19 +346,26 @@ class Daemon:
             return False
         chat = msg.get("chat") or {}
         sender = msg.get("from") or {}
-        reply_ctx = None
-        if msg.get("reply_to_message"):
-            rm = msg["reply_to_message"]
-            reply_ctx = {"text": (rm.get("text") or rm.get("caption") or "")[:600],
-                         "from": (rm.get("from") or {}).get("username")}
+        reply_ctx = extract_reply_context(msg)
+        forward_ctx = extract_forward_context(msg)
         kinds = [k for k in MEDIA_KINDS + ("location", "contact", "poll", "dice")
                  if k in msg]
         req = {"id": rid, "kind": "message", "chat_id": chat.get("id"),
-               "user_id": sender.get("id"), "message_id": msg.get("message_id"),
+               "chat_type": chat.get("type"),
+               "user_id": sender.get("id"),
+               "username": sender.get("username"),
+               "from_user": user_brief(sender),
+               "is_owner": self.cfg.is_owner(sender.get("id")),
+               "message_id": msg.get("message_id"),
                "message_thread_id": msg.get("message_thread_id"),
                "text": (msg.get("text") or msg.get("caption") or "").strip(),
-               "history": [], "instruction": "", "media": media,
-               "reply_to": reply_ctx, "input_kinds": kinds,
+               "history": [],
+               "instruction": context_instruction(forward_ctx, reply_ctx),
+               "media": media,
+               "reply_to": reply_ctx, "forward": forward_ctx,
+               "is_forwarded": forward_ctx is not None,
+               "via_bot": user_brief(msg.get("via_bot")),
+               "input_kinds": kinds,
                "media_group_id": msg.get("media_group_id"),
                "location": msg.get("location"), "contact": msg.get("contact"),
                "poll": msg.get("poll"), "raw": msg,
@@ -314,10 +430,12 @@ class Daemon:
             self.clear_thinking(rid)
             self.log(f"cancelled reply suppressed {rid}")
             return
+        req = load_json(self.queue.request_path(rid), {}) if is_reply else {}
+        if not isinstance(req, dict):
+            req = {}
         chat_id = data.get("chat_id")
         if chat_id is None and is_reply:
-            req = load_json(self.queue.request_path(rid), {})
-            chat_id = req.get("chat_id") if isinstance(req, dict) else None
+            chat_id = req.get("chat_id")
         if not self.cfg.chat_allowed(chat_id):
             self.queue.park_failed(path)
             self.log(f"parked delivery to non-allowlisted chat {chat_id} ({rid})")
@@ -326,7 +444,16 @@ class Daemon:
         if time.time() < st.get("next_try", 0):
             return
         try:
-            self._deliver_payload(chat_id, data)
+            self._deliver_payload(chat_id, data, req)
+        except ValueError as e:
+            # Deterministic payload problem (bad keyboard/reaction/
+            # attachment): retrying can never fix it, park immediately.
+            self.queue.park_failed(path)
+            if is_reply:
+                self.clear_thinking(rid)
+            self.log(f"parked {rid} invalid payload: "
+                     f"{scrub(str(e), self.cfg.bot_token)[:160]}")
+            return
         except Exception as e:
             st["attempts"] = st.get("attempts", 0) + 1
             if st["attempts"] >= MAX_DELIVERY_ATTEMPTS:
@@ -346,19 +473,59 @@ class Daemon:
             self.clear_thinking(rid)
         self.log(f"delivered {'reply' if is_reply else 'outbound'} {rid}")
 
-    def _deliver_payload(self, chat_id: int, data: dict) -> None:
-        thread = data.get("message_thread_id")
+    def _deliver_payload(self, chat_id: int, data: dict,
+                         req: dict | None = None) -> None:
+        """Reply/outbound payload (all fields optional, at least one
+        action required):
+          text, attachments/file_path   as before
+          inline_keyboard | buttons     inline buttons on the text (last
+                                        chunk) or first attachment
+          reaction                      emoji on the request message
+                                        (or reaction_message_id); ""
+                                        removes the bot's reaction
+          edit_message_id               edit that message instead of
+                                        sending (text and/or keyboard;
+                                        [] keyboard removes buttons)
+          reply_to_message_id           quote-reply target
+          quote_reply: true             quote-reply the request message
+        Invalid specs raise ValueError (parked, never retried)."""
+        req = req or {}
+        thread = data.get("message_thread_id") or req.get("message_thread_id")
         text = data.get("text")
         if text is not None and not isinstance(text, str):
             raise ValueError("text must be a string")
+        markup = normalize_inline_keyboard(
+            data.get("inline_keyboard", data.get("buttons")))
+        reaction = parse_reaction_spec(data["reaction"]) \
+            if "reaction" in data else None
+        edit_id = data.get("edit_message_id")
+        if edit_id is not None and (not isinstance(edit_id, int)
+                                    or isinstance(edit_id, bool)):
+            raise ValueError("edit_message_id must be an integer")
         attachments = data.get("attachments") or []
         if data.get("file_path"):
             attachments = [{"type": data.get("type", "document"),
                             "file_path": data["file_path"]}] + list(attachments)
-        if text:
-            if not self.send_text(chat_id, text, thread,
-                                  data.get("reply_to_message_id")):
+        if edit_id is not None and attachments:
+            raise ValueError("edit_message_id cannot combine with attachments")
+        if markup is not None and not text and not attachments \
+                and edit_id is None:
+            raise ValueError("inline_keyboard needs text, an attachment, "
+                             "or edit_message_id")
+        if not text and not attachments and reaction is None \
+                and edit_id is None:
+            raise ValueError("empty delivery (no text, attachments, "
+                             "reaction or edit)")
+
+        if edit_id is not None:
+            self._deliver_edit(chat_id, edit_id, text, markup)
+        elif text:
+            reply_to = data.get("reply_to_message_id") or (
+                req.get("message_id") if data.get("quote_reply") else None)
+            if not self.send_text(chat_id, text, thread, reply_to,
+                                  reply_markup=markup or None):
                 raise RuntimeError("sendMessage failed")
+            markup = None  # consumed by the text message
         for att in attachments:
             if not isinstance(att, dict):
                 raise ValueError("attachment must be an object")
@@ -373,19 +540,58 @@ class Daemon:
                     payload["caption"] = truncate_caption(att["caption"])
                 if thread:
                     payload["message_thread_id"] = thread
+                if markup is not None:
+                    payload["reply_markup"] = markup
+                    markup = None
                 r = self.client.call(method, payload, timeout=30)
             else:
                 p, err = self.validate_attachment(
                     att.get("file_path") or att.get("path"))
                 if err:
                     raise ValueError(f"attachment blocked: {err}")
+                kwargs = {}
+                if markup is not None:
+                    kwargs["reply_markup"] = markup
+                    markup = None
                 r = self.client.send_file(
                     chat_id, att.get("type", "document"), p,
-                    caption=truncate_caption(att.get("caption")), thread=thread)
+                    caption=truncate_caption(att.get("caption")),
+                    thread=thread, **kwargs)
             if not r.get("ok"):
                 raise RuntimeError(f"attachment send failed: {r.get('description')}")
-        if not text and not attachments:
-            raise ValueError("empty delivery (no text, no attachments)")
+        if reaction is not None:
+            target = (data.get("reaction_message_id")
+                      or data.get("reply_to_message_id")
+                      or edit_id or req.get("message_id"))
+            if not isinstance(target, int) or isinstance(target, bool):
+                raise ValueError("reaction needs a target message "
+                                 "(reaction_message_id or a request message)")
+            self._deliver_reaction(chat_id, target, reaction)
+
+    def _deliver_edit(self, chat_id: int, edit_id: int, text, markup) -> None:
+        if text:
+            if self.cfg.rich_rtl:
+                text = rtl_wrap(text)
+            r = self.client.edit_message_text(chat_id, edit_id, text,
+                                              reply_markup=markup)
+        elif markup is not None:
+            r = self.client.edit_message_reply_markup(chat_id, edit_id, markup)
+        else:
+            raise ValueError("edit_message_id needs text or inline_keyboard")
+        if not r.get("ok") and "not modified" not in \
+                str(r.get("description", "")).lower():
+            raise RuntimeError(f"edit failed: {r.get('description')}")
+
+    def _deliver_reaction(self, chat_id: int, message_id: int,
+                          reaction: dict) -> None:
+        r = self.client.set_message_reaction(
+            chat_id, message_id, reaction["reaction"],
+            is_big=reaction["is_big"])
+        if not r.get("ok") and "not_modified" not in \
+                str(r.get("description", "")).lower() and "not modified" \
+                not in str(r.get("description", "")).lower():
+            raise RuntimeError(f"setMessageReaction failed: "
+                               f"{r.get('description')}")
 
     def _reply_loop(self) -> None:
         while not self._stop.wait(0.5):

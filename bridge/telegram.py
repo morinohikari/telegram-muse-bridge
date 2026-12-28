@@ -149,7 +149,7 @@ class TelegramClient:
 
     # -- convenience ----------------------------------------------------
     def send_message(self, chat_id: int, text: str, *, thread=None,
-                     reply_to=None, parse_mode=None) -> dict:
+                     reply_to=None, parse_mode=None, reply_markup=None) -> dict:
         payload: dict = {"chat_id": chat_id, "text": text}
         if thread:
             payload["message_thread_id"] = thread
@@ -158,7 +158,47 @@ class TelegramClient:
                                            "allow_sending_without_reply": True}
         if parse_mode:
             payload["parse_mode"] = parse_mode
+        if reply_markup is not None:
+            payload["reply_markup"] = reply_markup
         return self.call("sendMessage", payload, timeout=20)
+
+    def answer_callback_query(self, callback_query_id: str, *,
+                              text: str | None = None,
+                              show_alert: bool = False) -> dict:
+        payload: dict = {"callback_query_id": callback_query_id}
+        if text:
+            payload["text"] = text[:200]
+            payload["show_alert"] = bool(show_alert)
+        return self.call("answerCallbackQuery", payload, timeout=10, retries=0)
+
+    def set_message_reaction(self, chat_id: int, message_id: int,
+                             reaction: list, *, is_big: bool = False) -> dict:
+        """reaction: [] removes the bot's reaction; otherwise a list with
+        one ReactionType (see bridge.interactions.parse_reaction_spec)."""
+        payload: dict = {"chat_id": chat_id, "message_id": message_id,
+                         "reaction": reaction}
+        if is_big:
+            payload["is_big"] = True
+        return self.call("setMessageReaction", payload, timeout=10, retries=0)
+
+    def edit_message_text(self, chat_id: int, message_id: int, text: str,
+                          *, reply_markup=None, parse_mode=None) -> dict:
+        payload: dict = {"chat_id": chat_id, "message_id": message_id,
+                         "text": text}
+        if reply_markup is not None:
+            payload["reply_markup"] = reply_markup
+        if parse_mode:
+            payload["parse_mode"] = parse_mode
+        return self.call("editMessageText", payload, timeout=20)
+
+    def edit_message_reply_markup(self, chat_id: int, message_id: int,
+                                  reply_markup=None) -> dict:
+        """reply_markup=None/empty removes the inline keyboard."""
+        return self.call("editMessageReplyMarkup",
+                         {"chat_id": chat_id, "message_id": message_id,
+                          "reply_markup": reply_markup
+                          or {"inline_keyboard": []}},
+                         timeout=10, retries=0)
 
     def send_chat_action(self, chat_id: int, action: str = "typing",
                          thread=None) -> dict:
@@ -168,7 +208,8 @@ class TelegramClient:
         return self.call("sendChatAction", payload, timeout=10, retries=0)
 
     def send_file(self, chat_id: int, kind: str, path: Path, *,
-                  caption: str | None = None, thread=None) -> dict:
+                  caption: str | None = None, thread=None,
+                  reply_markup=None) -> dict:
         """kind: photo | voice | audio | video | document | animation."""
         method = {"photo": "sendPhoto", "voice": "sendVoice",
                   "audio": "sendAudio", "video": "sendVideo",
@@ -187,6 +228,8 @@ class TelegramClient:
             add("message_thread_id", thread)
         if caption:
             add("caption", caption)
+        if reply_markup is not None:
+            add("reply_markup", json.dumps(reply_markup))
         mime = mimetypes.guess_type(path.name)[0] or "application/octet-stream"
         parts.append(
             f"--{boundary}\r\nContent-Disposition: form-data; "
