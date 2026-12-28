@@ -136,7 +136,9 @@ A button tap comes back as a new request with `"kind": "callback_query"`
 and the `callback_data` in `text` (the daemon acknowledges the tap
 immediately; set `callback_ack_text` for a toast). `"reaction"` reacts
 to the request message (`""` removes the bot's reaction; a reaction-only
-reply with no text is fine), and `"edit_message_id": <id>` with text
+reply with no text is fine; the worker instruction tells the agent to
+always pick one emoji that fits that specific message's meaning/mood),
+and `"edit_message_id": <id>` with text
 and/or a keyboard edits a bot message instead of sending a new one —
 `"inline_keyboard": []` removes its buttons. Invalid button/reaction
 specs are parked in `queue/failed/` immediately instead of retried.
@@ -177,11 +179,13 @@ The rest have sane defaults; see `config.example.json`.
 ## What it handles
 
 - Voice in, voice out: a voice message is answered with a spoken
-  voice note (offline Piper TTS incl. Persian, or your own TTS command;
-  text fallback if synthesis fails). `/voice` picks the voice per user
-  with inline buttons: male, female, cute, anime, deep cinematic and
-  narrator presets (Piper fa/en voices plus pitch/tempo processing —
-  inspired presets, never clones of real actors or characters)
+  voice note (text fallback if synthesis fails). `/voice` picks the
+  voice per user with inline buttons — real Persian voices, no
+  pitch-shifted stand-ins: Parisa and Mana (Persian female, tiny-ava),
+  Persian female 2 and Persian male (tiny-voca), and Maya (English
+  female, tiny-ava). Persian text is spoken as Persian; English text
+  stays English (Maya). Piper or your own TTS command remain as
+  fallbacks when the Persian models are not installed
 - Text, photo, voice, audio, video and documents in both directions
   (largest photo variant is downloaded; size caps apply)
 - Long replies split on UTF-16 boundaries, so emoji and Persian text
@@ -270,3 +274,11 @@ queue contents, or logs.
 ## Licence
 
 MIT licence — see [LICENSE](LICENSE).
+
+Voice models are not bundled; if you install them, their licences
+apply: tiny-ava v2 (Parisa/Mana/Maya) is CC BY 4.0 by Mehdi
+Allahyari / OncillaAI — keep that attribution; tiny-voca-persian
+builds on tiny-voca (Apache-2.0) with the persian-g2p-tiny front end
+(MIT). Models go in `.tts/fa/{ava,voca}` with a venv at
+`.tts/fa-venv` (torch, onnxruntime, soundfile, transformers), or
+point `BRIDGE_TTS_FA_DIR` / `BRIDGE_TTS_FA_PYTHON` at your install.
