@@ -9,3 +9,4 @@ state.json
 cancelled.json
 __pycache__/
 *.pyc
+.tts/
