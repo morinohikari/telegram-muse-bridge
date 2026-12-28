@@ -279,7 +279,5 @@ python3 -m bridge.health --json
 
 ---
 
-بر اساس پروژه‌ی
-[bni016/telegram-muse-bridge](https://github.com/bni016/telegram-muse-bridge)
-بازنویسی و بهتر شده. لایسنس MIT. سؤال یا مشکلی بود، توی همون ریپو
+ساخته‌ی Mori. لایسنس MIT. سؤال یا مشکلی بود، توی ریپو
 ایssue باز کن: https://git.morinohikari.cv/mori/telegram-muse-bridge
