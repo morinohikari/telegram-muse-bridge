@@ -32,6 +32,7 @@ from .interactions import (context_instruction,
 from .queue import FileQueue, atomic_write, load_json, now_iso
 from .telegram import TelegramClient, scrub
 from .textutil import rtl_wrap, split_text, truncate_caption
+from .tts import synthesize, wants_voice_reply
 
 MEDIA_KINDS = ("photo", "voice", "audio", "video", "animation",
                "document", "video_note", "sticker")
@@ -519,6 +520,19 @@ class Daemon:
 
         if edit_id is not None:
             self._deliver_edit(chat_id, edit_id, text, markup)
+        elif text and wants_voice_reply(req, data,
+                                        self.cfg.voice_reply_to_voice) \
+                and not any(a.get("type") == "voice"
+                            for a in attachments if isinstance(a, dict)):
+            if self._deliver_voice(chat_id, text, thread, req, markup):
+                markup = None  # consumed by the voice message
+            else:  # TTS/send failed: honest text fallback
+                reply_to = data.get("reply_to_message_id") or (
+                    req.get("message_id") if data.get("quote_reply") else None)
+                if not self.send_text(chat_id, text, thread, reply_to,
+                                      reply_markup=markup or None):
+                    raise RuntimeError("sendMessage failed")
+                markup = None
         elif text:
             reply_to = data.get("reply_to_message_id") or (
                 req.get("message_id") if data.get("quote_reply") else None)
@@ -567,6 +581,28 @@ class Daemon:
                 raise ValueError("reaction needs a target message "
                                  "(reaction_message_id or a request message)")
             self._deliver_reaction(chat_id, target, reaction)
+
+    def _deliver_voice(self, chat_id, text, thread, req, markup) -> bool:
+        """Speak the reply as a voice note. False -> caller sends text."""
+        rid = req.get("id") or "outbound"
+        dest = self.cfg.attachment_path / f"voice-{rid}.ogg"
+        res = synthesize(text, dest)
+        if not res.ok:
+            self.log(f"voice reply TTS unavailable ({res.backend}: "
+                     f"{res.detail}); sending text")
+            return False
+        kwargs = {}
+        if markup is not None:
+            kwargs["reply_markup"] = markup
+        r = self.client.send_file(chat_id, "voice", res.path,
+                                  thread=thread, **kwargs)
+        dest.unlink(missing_ok=True)
+        if not r.get("ok"):
+            self.log(f"sendVoice failed: {r.get('description')}; "
+                     "sending text")
+            return False
+        self.log(f"voice reply sent via {res.backend}")
+        return True
 
     def _deliver_edit(self, chat_id: int, edit_id: int, text, markup) -> None:
         if text:

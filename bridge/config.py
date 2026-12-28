@@ -43,6 +43,7 @@ class Config:
     multi_user: bool = False
     owner_user_id: int | None = None  # default: first allowed_user_ids
     queue_reactions: bool = True     # queue message_reaction updates
+    voice_reply_to_voice: bool = True  # voice in -> spoken voice-note reply
     callback_ack_text: str = ""      # toast shown when a button is tapped
     bot_token: str = ""
     queue_dir: str = "./queue"
@@ -171,7 +172,7 @@ def validate(cfg: Config) -> Config:
         if not isinstance(v, int) or isinstance(v, bool) or not lo <= v <= hi:
             errs.append(f"{key} must be an integer in [{lo}, {hi}]")
     for key in ("rich_rtl", "typing_indicator", "multi_user",
-                "queue_reactions"):
+                "queue_reactions", "voice_reply_to_voice"):
         if not isinstance(getattr(cfg, key), bool):
             errs.append(f"{key} must be true or false")
     bc = cfg.bot_commands

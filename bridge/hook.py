@@ -44,6 +44,10 @@ WORKER_INSTRUCTION = (
     "requests), \"reaction\": \"👍\" (react to their message; \"\" "
     "removes), \"quote_reply\": true, or \"edit_message_id\": <id> with "
     "text/inline_keyboard to edit a bot message instead of sending. "
+    "If the request came in as voice/audio, your text reply is spoken "
+    "back as a voice note automatically (keep it short and speakable; "
+    "links/code fall back to text) — set \"voice\": false to force "
+    "text, or \"voice\": true to speak a text request too. "
     "The daemon delivers it and cleans up. Never put secrets in replies.")
 
 
