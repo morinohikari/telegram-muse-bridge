@@ -279,5 +279,5 @@ python3 -m bridge.health --json
 
 ---
 
-ساخته‌ی Mori. لایسنس MIT. سؤال یا مشکلی بود، توی ریپو
+لایسنس MIT. سؤال یا مشکلی بود، توی ریپو
 ایssue باز کن: https://git.morinohikari.cv/mori/telegram-muse-bridge
