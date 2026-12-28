@@ -415,4 +415,18 @@ dm.handle_message({"chat": {"id": -200, "type": "supergroup"},
                    "from": {"id": GUEST}, "message_id": 7, "text": "spam"})
 check("guest in non-allowed chat ignored", len(queued(dm)) == 1)
 
+# --- voice reply to voice -------------------------------------------------
+def test_voice_reply():
+    from bridge.tts import clean_for_speech, detect_lang, wants_voice_reply
+    assert wants_voice_reply({"input_kinds": ["voice"]}, {}, True)
+    assert wants_voice_reply({"media": {"kind": "audio"}}, {}, True)
+    assert not wants_voice_reply({"input_kinds": ["photo"]}, {}, True)
+    assert not wants_voice_reply({"input_kinds": ["voice"]}, {}, False)
+    assert not wants_voice_reply({"input_kinds": ["voice"]},
+                                 {"voice": False}, True)
+    assert wants_voice_reply({"input_kinds": []}, {"voice": True}, False)
+    assert clean_for_speech("**سلام** `کد` https://x.y 🗿") == "سلام کد"
+    assert detect_lang("سلام") == "fa" and detect_lang("hi") == "en"
+    print("voice-reply checks ok")
+test_voice_reply()
 print(f"ALL PASS ({PASS} checks)")
