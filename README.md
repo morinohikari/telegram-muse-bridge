@@ -178,12 +178,15 @@ The rest have sane defaults; see `config.example.json`.
 
 - Voice in, voice out: a voice message is answered with a spoken
   voice note (offline Piper TTS incl. Persian, or your own TTS command;
-  text fallback if synthesis fails)
+  text fallback if synthesis fails). `/voice` picks the voice per user
+  with inline buttons: male, female, cute, anime, deep cinematic and
+  narrator presets (Piper fa/en voices plus pitch/tempo processing —
+  inspired presets, never clones of real actors or characters)
 - Text, photo, voice, audio, video and documents in both directions
   (largest photo variant is downloaded; size caps apply)
 - Long replies split on UTF-16 boundaries, so emoji and Persian text
   don't break mid-character
-- `/start`, `/help`, `/status`, `/ping`, `/cancel` in the bot
+- `/start`, `/help`, `/status`, `/ping`, `/voice`, `/cancel` in the bot
 - Inline buttons (taps queue `callback_query` requests), reactions in
   both directions, reply/quote and forward context on every request
 - Restarts without double answers: the update offset is only saved
