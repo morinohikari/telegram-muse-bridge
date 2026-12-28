@@ -41,5 +41,6 @@
     "queue_reactions": true,
     "rich_rtl": false,
     "thinking_text": "thinking...",
-    "typing_indicator": true
+    "typing_indicator": true,
+    "voice_reply_to_voice": true
 }

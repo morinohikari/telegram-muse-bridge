@@ -162,6 +162,7 @@ actually touch:
 | `multi_user` | Opt-in for more than one allowed user. Default `false`: exactly one user, and a longer allowlist is a startup error. |
 | `owner_user_id` | The owner (default: first `allowed_user_ids`). Only the owner gets `/status` and chat-wide `/cancel`. |
 | `queue_reactions` | Queue `message_reaction` updates as requests. Default `true`. |
+| `voice_reply_to_voice` | A voice/audio request gets a spoken voice-note reply (TTS) instead of text. Default `true`; a reply can force it with `"voice": true` or opt out with `"voice": false`. TTS failure falls back to text. See `bridge/tts.py`. |
 | `callback_ack_text` | Toast shown when an inline button is tapped. |
 | `bot_token` | Prefer the `TELEGRAM_BOT_TOKEN` env var. A Muse `hsurr:...` vault surrogate also works; with the marker `hsurr:custom.telegram`, a fresh short-lived surrogate is fetched per call (cached 60s) so no long-lived secret sits in config. |
 | `rich_rtl` | Wrap Persian/Arabic/Hebrew lines for correct RTL rendering. |
@@ -175,6 +176,9 @@ The rest have sane defaults; see `config.example.json`.
 
 ## What it handles
 
+- Voice in, voice out: a voice message is answered with a spoken
+  voice note (offline Piper TTS incl. Persian, or your own TTS command;
+  text fallback if synthesis fails)
 - Text, photo, voice, audio, video and documents in both directions
   (largest photo variant is downloaded; size caps apply)
 - Long replies split on UTF-16 boundaries, so emoji and Persian text
