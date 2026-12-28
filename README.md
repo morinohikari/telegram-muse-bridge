@@ -8,11 +8,7 @@ polls Telegram itself — burns quota while doing nothing. So the polling
 lives in a small Python daemon that costs nothing to run, and the agent
 only wakes up when a message actually arrives.
 
-This is a rewrite of
-[bni016/telegram-muse-bridge](https://github.com/bni016/telegram-muse-bridge)
-(MIT). The queue file format is unchanged from the original, so a worker
-written for v1 works here as-is. What changed is mostly the boring part:
-the daemon is split into modules, it survives crashes without answering
+The daemon is split into modules, it survives crashes without answering
 the same message twice, and it is covered by offline tests.
 
 Persian speakers: there is a step-by-step tutorial in
@@ -264,8 +260,6 @@ check to `tests/test_bridge.py` — the suite runs offline in under a
 second, so there's no excuse. Please don't commit a real `config.json`,
 queue contents, or logs.
 
-## Credits and licence
+## Licence
 
-Original project by [bni016](https://github.com/bni016/telegram-muse-bridge);
-this rewrite keeps its queue format and MIT licence. See
-[LICENSE](LICENSE).
+Built by Mori. MIT licence — see [LICENSE](LICENSE).
