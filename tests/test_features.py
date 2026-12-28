@@ -434,16 +434,16 @@ test_voice_reply()
 def test_voice_presets_and_prefs(tmp_path=None):
     from bridge.tts import VOICE_PRESETS
     from bridge.voice_prefs import VoicePrefs
-    assert {"male", "female", "cute", "anime", "cinematic",
-            "narrator"} <= set(VOICE_PRESETS)
+    assert {"parisa", "mana", "voca_female", "voca_male",
+            "maya"} == set(VOICE_PRESETS)
     import tempfile
     from pathlib import Path
     with tempfile.TemporaryDirectory() as d:
         prefs = VoicePrefs(Path(d) / "voice_prefs.json")
-        assert prefs.get(1) == "male"
-        assert prefs.set(1, "anime") and prefs.get(1) == "anime"
-        assert not prefs.set(1, "nope") and prefs.get(1) == "anime"
-        assert prefs.get(2) == "male"  # per-user isolation
+        assert prefs.get(1) == "parisa"
+        assert prefs.set(1, "mana") and prefs.get(1) == "mana"
+        assert not prefs.set(1, "nope") and prefs.get(1) == "mana"
+        assert prefs.get(2) == "parisa"  # per-user isolation
 
 test_voice_presets_and_prefs()
 print(f"ALL PASS ({PASS} checks)")
