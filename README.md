@@ -243,6 +243,13 @@ claim means the worker died; the request gets requeued on its own.
 and have the worker send `"rich": false` unless it really means
 Markdown.
 
+**What about approval prompts?** They can't be approved from
+Telegram. The approval card has to be answered in the Muse app
+itself — the bridge only carries messages and cannot press Allow for
+you. If the same card keeps coming back, choose **Always allow** for
+that specific site or recipient when the card offers it, and it will
+stop asking every time. Purchases always need a fresh approval.
+
 ## Tests
 
 ```bash
