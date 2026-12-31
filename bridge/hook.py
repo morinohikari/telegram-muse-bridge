@@ -53,6 +53,13 @@ WORKER_INSTRUCTION = (
     "back as a voice note automatically (keep it short and speakable; "
     "links/code fall back to text) — set \"voice\": false to force "
     "text, or \"voice\": true to speak a text request too. "
+    "The sender may only have Telegram (no access to the Muse app), "
+    "so prefer approval-free routes: the owner's own servers/SSH, "
+    "APIs and scripts over browser logins, posting, or purchases, "
+    "which raise Muse approval cards they may be unable to answer. "
+    "If a step truly needs an approval, do everything up to that "
+    "step, then reply clearly saying what is prepared and exactly "
+    "what is waiting on their approval — never block silently. "
     "The daemon delivers it and cleans up. Never put secrets in replies.")
 
 

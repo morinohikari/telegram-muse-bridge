@@ -173,6 +173,7 @@ actually touch:
 | `max_download_mb` / `max_upload_mb` | Size caps for media in each direction. |
 | `claim_lease_seconds` | How long a worker claim stays valid without a heartbeat. |
 | `max_workers` | Requests claimed at once. |
+| `approval_watchdog_seconds` | A claimed request unanswered for this many seconds gets one Telegram heads-up that it may be waiting on a Muse approval. Default 240; 0 disables. |
 
 The rest have sane defaults; see `config.example.json`.
 
@@ -250,10 +251,20 @@ you. If the same card keeps coming back, choose **Always allow** for
 that specific site or recipient when the card offers it, and it will
 stop asking every time. Purchases always need a fresh approval.
 
+So you are never left guessing, the bridge runs a watchdog: a claimed
+request still unanswered after `approval_watchdog_seconds` (default
+240) gets one message in the same chat saying it may be waiting on an
+approval, with a button that opens Muse. Once per request only, and
+long-running work can trigger it too — hence "may". The worker is also
+instructed to prefer approval-free routes (your own servers and APIs
+over browser logins, posting, and purchases) and, when a step really
+needs an approval, to prepare everything up to that step and say
+clearly what is waiting instead of blocking silently.
+
 ## Tests
 
 ```bash
-python3 tests/test_bridge.py   # 36 offline checks, no network, no real token
+python3 tests/test_bridge.py   # 46 offline checks, no network, no real token
 python3 tests/test_features.py # buttons/reactions/reply/forward/multi-user
 python3 -m bridge.health       # daemon + queue status (--json for scripts)
 ```

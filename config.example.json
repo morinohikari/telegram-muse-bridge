@@ -3,6 +3,7 @@
     "allowed_user_ids": [
         123456789
     ],
+    "approval_watchdog_seconds": 240,
     "attachment_root": "outbox",
     "bot_commands": [
         {

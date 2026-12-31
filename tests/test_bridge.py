@@ -169,8 +169,10 @@ class MockClient:
         sent.append((method, payload))
         return {"ok": True, "result": {"message_id": 7}}
 
-    def send_message(self, chat_id, text, thread=None, reply_to=None, parse_mode=None):
-        sent.append(("sendMessage", {"chat_id": chat_id, "text": text}))
+    def send_message(self, chat_id, text, thread=None, reply_to=None,
+                     parse_mode=None, reply_markup=None):
+        sent.append(("sendMessage", {"chat_id": chat_id, "text": text,
+                                     "reply_markup": reply_markup}))
         return {"ok": True, "result": {"message_id": 7}}
 
     def send_chat_action(self, chat_id, action="typing", thread=None):
@@ -223,5 +225,58 @@ daemon.handle_message({"chat": {"id": 111}, "from": {"id": 111},
                        "message_id": 3, "text": "/status"})
 check("status answered", any("Bridge OK" in p.get("text", "") for _, p in sent)
       and len(daemon.queue.pending_requests()) == 0)
+
+# --- approval watchdog: once, after threshold, never after reply -----------
+check("watchdog default 240", Config().approval_watchdog_seconds == 240)
+check("watchdog negative rejected", raises(lambda: validate(Config(
+    allowed_user_ids=[1], bot_token=SURROGATE,
+    approval_watchdog_seconds=-1))))
+wcfg = Config(allowed_user_ids=[111], bot_token=SURROGATE, base_dir=TMP,
+              queue_dir="./queue3", attachment_root="outbox",
+              approval_watchdog_seconds=240)
+wdaemon = Daemon(wcfg, client=MockClient())
+wrid = str(uuid.uuid4())
+wdaemon.queue.put_request({"id": wrid, "kind": "message", "chat_id": 111,
+                           "user_id": 111, "text": "long task"})
+t0 = 1_000_000.0
+sent.clear()
+wdaemon.check_watchdog(now=t0)  # unclaimed: timer must not start
+wdaemon.check_watchdog(now=t0 + 10000)
+check("watchdog silent while unclaimed", not sent)
+check("watchdog claim", wdaemon.queue.claim(wrid, 300))
+wdaemon.check_watchdog(now=t0)  # first sight of the claim: timer starts
+wdaemon.check_watchdog(now=t0 + 239)
+check("watchdog silent before threshold", not sent)
+wdaemon.check_watchdog(now=t0 + 240)
+wd = [p for m, p in sent if m == "sendMessage"]
+check("watchdog fires once at threshold", len(wd) == 1
+      and wd[0]["chat_id"] == 111 and "ممکنه" in wd[0]["text"]
+      and wd[0]["reply_markup"]["inline_keyboard"][0][0]["url"]
+      == "https://muse.ai")
+wdaemon.check_watchdog(now=t0 + 10000)
+check("watchdog never repeats", len(
+    [1 for m, _ in sent if m == "sendMessage"]) == 1)
+# reply lands -> forgotten; a fresh request answered in time stays silent
+atomic_write(wdaemon.queue.reply_path(wrid), {"text": "done"})
+wdaemon.check_watchdog(now=t0 + 20000)
+check("watchdog forgotten after reply", wrid not in wdaemon._watchdog)
+wrid2 = str(uuid.uuid4())
+wdaemon.queue.put_request({"id": wrid2, "kind": "message", "chat_id": 111,
+                           "user_id": 111, "text": "quick task"})
+wdaemon.queue.claim(wrid2, 300)
+sent.clear()
+wdaemon.check_watchdog(now=t0)
+atomic_write(wdaemon.queue.reply_path(wrid2), {"text": "done"})
+wdaemon.check_watchdog(now=t0 + 10000)
+check("watchdog silent when reply beats threshold", not sent)
+# disabled at 0
+wcfg.approval_watchdog_seconds = 0
+wrid3 = str(uuid.uuid4())
+wdaemon.queue.put_request({"id": wrid3, "kind": "message", "chat_id": 111,
+                           "user_id": 111, "text": "disabled"})
+wdaemon.queue.claim(wrid3, 300)
+wdaemon.check_watchdog(now=t0)
+wdaemon.check_watchdog(now=t0 + 10000)
+check("watchdog disabled at 0", not sent)
 
 print(f"ALL PASS ({PASS} checks)")

@@ -12,6 +12,10 @@ Reliability rules:
   is ever sent to a chat outside the allowlist.
 - While a request is pending, a typing indicator is refreshed; a
   "thinking" placeholder message is edited away on delivery if sent.
+- Approval watchdog: a claimed request still unanswered after
+  approval_watchdog_seconds gets ONE Telegram heads-up that it may be
+  waiting on a Muse approval card (answerable only in the Muse app;
+  the bridge can never approve anything itself).
 - Single instance via flock; graceful SIGTERM/SIGINT shutdown.
 """
 from __future__ import annotations
@@ -43,6 +47,10 @@ EXT_BY_KIND = {"photo": ".jpg", "voice": ".ogg", "audio": ".mp3",
 ALLOWED_UPDATES = ["message", "edited_message", "callback_query",
                    "message_reaction", "message_reaction_count"]
 MAX_DELIVERY_ATTEMPTS = 8
+WATCHDOG_TEXT = ("این کار یکم طول کشیده؛ ممکنه گیر اپروال میوز کرده باشه. "
+                 "اگه کارت اپروال اومده، فقط تو خود اپ میوز می‌شه تأییدش کرد.")
+WATCHDOG_BUTTON = {"text": "باز کردن اپروال‌های Muse",
+                   "url": "https://muse.ai"}
 
 
 class Daemon:
@@ -58,6 +66,9 @@ class Daemon:
         self.client = client or TelegramClient(cfg.bot_token, log=self.log)
         self._thinking: dict[str, dict] = {}   # rid -> {chat_id, message_id}
         self._typing_chats: dict[int, float] = {}
+        # rid -> {since, notified, attempts} for the approval watchdog.
+        # In-memory only: a daemon restart just restarts the timer.
+        self._watchdog: dict[str, dict] = {}
         self._media_sem = threading.Semaphore(2)
         self.started_at = time.time()
 
@@ -161,6 +172,63 @@ class Daemon:
                     pending_chats.add(req["chat_id"])
             for chat_id in pending_chats:
                 self.client.send_chat_action(chat_id, "typing")
+
+    # -- approval watchdog ---------------------------------------------------
+    def check_watchdog(self, now: float | None = None) -> None:
+        """One watchdog pass. A claimed message/callback request with no
+        reply after approval_watchdog_seconds gets ONE heads-up in its
+        originating chat (allowlist-checked like every send). The timer
+        starts when the daemon first sees the claim; requests that get a
+        reply, finish, or are cancelled are forgotten, so nothing is
+        sent after the answer lands."""
+        threshold = self.cfg.approval_watchdog_seconds
+        if not threshold:
+            self._watchdog.clear()
+            return
+        now = time.time() if now is None else now
+        live: set[str] = set()
+        for path in self.queue.pending_requests():
+            req = load_json(path, {})
+            if not isinstance(req, dict):
+                continue
+            rid = req.get("id") or path.stem
+            if req.get("kind") not in ("message", "callback_query"):
+                continue
+            if req.get("media_pending") or self.queue.is_cancelled(rid):
+                continue
+            if not (self.queue.dir / "claims" / f"{rid}.claim").exists():
+                continue  # not claimed yet: worker hasn't started
+            if self.queue.reply_path(rid).exists():
+                continue  # answered; delivery is the reply loop's job
+            live.add(rid)
+            st = self._watchdog.setdefault(
+                rid, {"since": now, "notified": False, "attempts": 0})
+            if st["notified"] or st["attempts"] >= 3:
+                continue
+            if now - st["since"] < threshold:
+                continue
+            chat_id = req.get("chat_id")
+            if not self.cfg.chat_allowed(chat_id):
+                st["notified"] = True  # never send outside the allowlist
+                continue
+            st["attempts"] += 1
+            sent = self.send_text(
+                chat_id, WATCHDOG_TEXT, req.get("message_thread_id"),
+                reply_markup={"inline_keyboard": [[WATCHDOG_BUTTON]]})
+            if sent:
+                st["notified"] = True
+                self.log(f"approval watchdog notified {rid} chat={chat_id}")
+        for rid in list(self._watchdog):
+            if rid not in live:
+                del self._watchdog[rid]
+
+    def _watchdog_loop(self) -> None:
+        while not self._stop.wait(15):
+            try:
+                self.check_watchdog()
+            except Exception as e:
+                self.log(f"watchdog error: "
+                         f"{scrub(str(e), self.cfg.bot_token)[:160]}")
 
     # -- inbound -------------------------------------------------------------
     def handle_update(self, upd: dict) -> None:
@@ -714,6 +782,7 @@ class Daemon:
 
         threading.Thread(target=self._reply_loop, daemon=True).start()
         threading.Thread(target=self._typing_loop, daemon=True).start()
+        threading.Thread(target=self._watchdog_loop, daemon=True).start()
         self.log(f"daemon start offset={offset}")
         failures: dict[int, int] = {}
         while not self._stop.is_set():

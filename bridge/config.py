@@ -57,6 +57,11 @@ class Config:
     max_upload_mb: int = 50
     max_workers: int = 2
     claim_lease_seconds: int = 300
+    # Approval watchdog: a claimed request with no reply after this many
+    # seconds gets ONE Telegram heads-up that it may be waiting on a
+    # Muse approval card (which can only be answered in the Muse app).
+    # 0 disables. Long tasks trigger it too, so wording stays "maybe".
+    approval_watchdog_seconds: int = 240
     poll_timeout_seconds: int = 25
     bot_commands: list[dict] = field(default_factory=lambda: list(DEFAULT_COMMANDS))
     # Directory the config file lives in; relative paths resolve from here.
@@ -167,6 +172,7 @@ def validate(cfg: Config) -> Config:
     for key, lo, hi in (("history_limit", 0, 100), ("history_char_cap", 0, 100000),
                         ("max_download_mb", 1, 100), ("max_upload_mb", 1, 200),
                         ("max_workers", 1, 32), ("claim_lease_seconds", 60, 86400),
+                        ("approval_watchdog_seconds", 0, 86400),
                         ("poll_timeout_seconds", 0, 50)):
         v = getattr(cfg, key)
         if not isinstance(v, int) or isinstance(v, bool) or not lo <= v <= hi:
